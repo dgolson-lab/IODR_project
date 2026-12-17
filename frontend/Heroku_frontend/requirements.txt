@@ -1,0 +1,11 @@
+gunicorn
+django-heroku
+numpy
+pandas
+requests
+dash
+rq
+whitenoise==5.2.0
+plotly
+scipy
+dash-bootstrap-components

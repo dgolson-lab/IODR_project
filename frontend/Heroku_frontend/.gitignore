@@ -1,0 +1,5 @@
+__pycache__/
+output.log
+Procfile
+.DS_Store
+venv
