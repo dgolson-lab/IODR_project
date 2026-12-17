@@ -1,4 +1,5 @@
 # IODR Project
+Repository containing all files used in the IODR project. See each folder for more specific details.
 
 ## Backend
 Contains instructions for setting up the RaspberryPi server. 
