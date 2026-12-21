@@ -9,16 +9,18 @@ import sys
 
 import oled
 import sensors as sens
-#import config_routine   # Excluded currently since as726x is not in use
+import config_routine   # Exclude when not using as726x or as7343
 import led_ctrl          # NeoPixel / builtin LED setup 
 from influxdb_lib import InfluxDBClient
 import wifi
 import network
 from dpad import QwiicDPad, LEFT, RIGHT, CENTER, UP, DOWN
+import oled_screens as screens
 
 import qwiic_veml6030
 #import qwiic_as726x           # as726x sensor currently not in use
 import qwiic_tca9548a          # SparkFun Qwiic MUX driver
+from as7343 import AS7343
 
 # ---------------------------------------------------------------------------
 # Config
@@ -28,7 +30,7 @@ import qwiic_tca9548a          # SparkFun Qwiic MUX driver
 from manual_config import (
     DEVICE_ID, UPLOAD_INTERVAL_MS, OD_READ_INTERVAL_MS, POINTS_TO_AVERAGE,
     MUX_CHANNELS, ACTIVE_SENSOR,
-    VEML6030_GAIN, VEML6030_INTEG_TIME_MS, AS726X_GAIN_CODE,
+    VEML6030_GAIN, VEML6030_INTEG_TIME_MS, AS726X_GAIN_CODE, AS7343_GAIN,
     SEQUENTIAL_LEDS, 
     INFLUXDB_HOST, INFLUXDB_PORT, INFLUXDB_TOKEN, INFLUXDB_ORG, INFLUXDB_BUCKET,
     I2C_BUS_ID, I2C_SCL_PIN, I2C_SDA_PIN, I2C_FREQ_HZ,
@@ -36,6 +38,70 @@ from manual_config import (
 )
 
 DEBUG_MODE = False
+
+# ---------------------------------------------------------------------------
+# Blank value saving helpers
+# ---------------------------------------------------------------------------
+
+import json
+import os
+
+BLANK_FILE = "blank_values.json"
+
+
+def _blank_signature():
+    """Settings that make a saved blank invalid if they change."""
+    if ACTIVE_SENSOR == "veml6030":
+        sig = {"sensor": ACTIVE_SENSOR,
+               "gain": VEML6030_GAIN, "integ": VEML6030_INTEG_TIME_MS}
+    elif ACTIVE_SENSOR == "as7343":
+        sig = {"sensor": ACTIVE_SENSOR, "gain": AS7343_GAIN}
+    else:
+        sig = {"sensor": ACTIVE_SENSOR, "gain": AS726X_GAIN_CODE}
+    return {k: str(v) for k, v in sig.items()}   # str() so JSON round-trips equal
+
+
+def save_blank_values():
+    """Write blank_values to flash, keyed by MUX channel (not tube position)."""
+    data = {
+        "signature": _blank_signature(),
+        "blanks": {str(ch): blank_values[i] for i, ch in enumerate(MUX_CHANNELS)},
+    }
+    try:
+        # write to a temp file first so a power loss can't corrupt the good one
+        with open(BLANK_FILE + ".tmp", "w") as f:
+            json.dump(data, f)
+        try:
+            os.remove(BLANK_FILE)
+        except OSError:
+            pass
+        os.rename(BLANK_FILE + ".tmp", BLANK_FILE)
+        print("Blank values saved to", BLANK_FILE)
+    except OSError as e:
+        print("Could not save blank values:", e)
+
+
+def load_blank_values():
+    """
+    Return a list with one entry per entry in MUX_CHANNELS: the saved blank,
+    or None if that channel has no saved value. All None if there is no file,
+    it is unreadable, or the sensor/gain settings no longer match.
+    """
+    n = len(MUX_CHANNELS)
+    try:
+        with open(BLANK_FILE) as f:
+            data = json.load(f)
+        if data["signature"] != _blank_signature():
+            print("Saved blanks are for different sensor settings; ignoring.")
+            return [None] * n
+        saved = data["blanks"]
+        vals = []
+        for ch in MUX_CHANNELS:
+            v = saved.get(str(ch))
+            vals.append(float(v) if v is not None else None)
+        return vals
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return [None] * n
 
 # ---------------------------------------------------------------------------
 # Hardware setup
@@ -99,13 +165,27 @@ def _make_as726x_for_channel(ch):
     mux.enable_channels(ch)
     return MuxedSensor(mux, ch, qwiic_as726x.QwiicAS726x())   # no i2c arg
 
+def _make_as7343_for_channel(ch):                         
+    mux.disable_all()
+    mux.enable_channels(ch)
+    try:
+        # The AS7343 driver takes the raw machine.I2C object, not the qwiic wrapper.
+        # Its constructor does a soft reset and raises OSError if the chip is absent.
+        dev = AS7343(i2c0)
+    except OSError:
+        print("ERROR: AS7343 not found on MUX ch {}. Check wiring.".format(ch))
+        sys.exit(1)
+    return MuxedSensor(mux, ch, dev)
+
+VEML_SENSORS    = []                                   
+AS726X_SENSORS  = []
+AS7343_SENSORS  = []
 if ACTIVE_SENSOR == "veml6030":
     VEML_SENSORS   = [_make_veml_for_channel(ch) for ch in MUX_CHANNELS]
-    AS726X_SENSORS = []
+elif ACTIVE_SENSOR == "as7343":                            
+    AS7343_SENSORS = [_make_as7343_for_channel(ch) for ch in MUX_CHANNELS]
 else:
-    VEML_SENSORS   = []
     AS726X_SENSORS = [_make_as726x_for_channel(ch) for ch in MUX_CHANNELS]
-
 
 # ---------------------------------------------------------------------------
 # Shared configs dict (used by sensors.py and config_routine.py) [1][2]
@@ -140,50 +220,31 @@ db = InfluxDBClient(
 # window — the channel switch is microseconds compared to the millisecond-
 # scale integration time of the sensors.
 def _read_all_channels_one_shot():
-    """
-    Performs one ambient + one signal read across all MUX channels using
-    a single shared LED pulse. Returns ambient-subtracted readings, one
-    per channel, in the same order as MUX_CHANNELS.
-    """
-    sensor_list = AS726X_SENSORS if ACTIVE_SENSOR == "as726x" else VEML_SENSORS
+    sensor_list = _sensor_list()                           
 
     # --- ambient (LED off) ---
-    led_ctrl.set_tube_leds(led_ctrl.LED_OFF)    
-    led_ctrl.set_builtin_led(led_ctrl.LED_OFF)  
+    led_ctrl.set_tube_leds(led_ctrl.LED_OFF)
+    led_ctrl.set_builtin_led(led_ctrl.LED_OFF)
     time.sleep(configs["wind_up_time"])
-    ambient = []
-    for s in sensor_list:
-        if ACTIVE_SENSOR == "as726x":
-            s.take_measurements()
-            ambient.append(s.get_calibrated_orange())
-        else:
-            ambient.append(float(s.read_light()))
+    ambient = [_read_sensor_value(s) for s in sensor_list] 
 
     # --- signal (LED on) ---
-    led_ctrl.set_tube_leds(led_ctrl.LED_ON)    
-    led_ctrl.set_builtin_led(led_ctrl.LED_ON)  
+    led_ctrl.set_tube_leds(led_ctrl.LED_ON)
+    led_ctrl.set_builtin_led(led_ctrl.LED_ON)
     time.sleep(configs["wind_up_time"])
-    signal = []
-    for s in sensor_list:
-        if ACTIVE_SENSOR == "as726x":
-            s.take_measurements()
-            signal.append(s.get_calibrated_orange())
-        else:
-            signal.append(float(s.read_light()))
+    signal = [_read_sensor_value(s) for s in sensor_list]   
 
-    led_ctrl.set_tube_leds(led_ctrl.LED_OFF)    
-    led_ctrl.set_builtin_led(led_ctrl.LED_OFF)  
+    led_ctrl.set_tube_leds(led_ctrl.LED_OFF)
+    led_ctrl.set_builtin_led(led_ctrl.LED_OFF)
     time.sleep(configs["wind_down_time"])
 
-    # +0.1 to avoid log(0) downstream, matching sensors.py behaviour [4]
     return [signal[i] - ambient[i] + 0.1 for i in range(len(sensor_list))]
 
 
 def read_light_all_tubes(points_to_average=POINTS_TO_AVERAGE):
     """Average several one-shot reads across all tubes."""
     if SEQUENTIAL_LEDS:
-        sensor_list = AS726X_SENSORS if ACTIVE_SENSOR == "as726x" else VEML_SENSORS
-        return sens.read_all_sequential(sensor_list, ACTIVE_SENSOR, configs,
+        return sens.read_all_sequential(_sensor_list(), ACTIVE_SENSOR, configs, 
                                         points_to_average)
 
     n = len(MUX_CHANNELS)
@@ -258,12 +319,18 @@ center_fired       = False  # blank already triggered for this hold
 # ---------------------------------------------------------------------------
 # OD calculation per tube [4]
 # ---------------------------------------------------------------------------
-def _sensor_list():
-    return AS726X_SENSORS if ACTIVE_SENSOR == "as726x" else VEML_SENSORS
+def _sensor_list():                                        
+    if ACTIVE_SENSOR == "as7343":
+        return AS7343_SENSORS
+    if ACTIVE_SENSOR == "as726x":
+        return AS726X_SENSORS
+    return VEML_SENSORS
 
 
 def _read_sensor_value(sensor):
     """One reading from one (MUX-proxied) sensor."""
+    if ACTIVE_SENSOR == "as7343":                         
+        return sens.read_as7343_orange(sensor)             # FXL (~600 nm)
     if ACTIVE_SENSOR == "as726x":
         sensor.take_measurements()
         return sensor.get_calibrated_orange()
@@ -357,7 +424,8 @@ def set_blank(tube_idx=None):
         configs["blank"]     = blank_values
         configs["blank_set"] = True
         print("Blank set:", blank_values)
-        oled.write("\n".join(build_blank_lines()))
+        save_blank_values()
+        oled.write("\n".join(screens.build_blank_lines(blank_values))) 
     else:
         tube_num = tube_idx + 1
         oled.write("Setting blank value\nfor tube {}".format(tube_num))
@@ -366,7 +434,9 @@ def set_blank(tube_idx=None):
         time.sleep(configs["wind_down_time"])   # let the sensor settle with the LEDs off
         blank_values[tube_idx] = read_light_one_tube(tube_idx)
         configs["blank"] = blank_values
+        configs["blank_set"] = True
         print("Blank set for tube {}: {}".format(tube_num, blank_values[tube_idx]))
+        save_blank_values()
         oled.write("Blank Values:\n\nTube {}: {}".format(
             tube_num, int(blank_values[tube_idx])))
 
@@ -387,155 +457,37 @@ def discard_tube_readings(tube_num):
 # ---------------------------------------------------------------------------
 # OLED screens (21 characters x 8 lines)
 # ---------------------------------------------------------------------------
-def _fit(text, width=6):
-    """First `width` characters of text."""
-    return str(text)[:width]
+# Gain code to actual gain
+AS726X_GAIN_VALUES = {0: 1.0, 1: 3.7, 2: 16.0, 3: 64.0}     
 
 
-def build_summary_lines():
-    """
-    All-tube OD screen. Tubes 1-4 on the left, 5-8 on the right, temperature
-    on its own line. Tubes that are not included, or have no reading yet,
-    are left empty.
-
-        Summary of All Tubes:
-        1:  0.42   5:  0.31
-        2: -0.38   6:
-        3:         7:
-        4:         8:
-
-        Temp: 23.57
-    """
-    od = {t: od_val for t, od_val, _, _ in latest_results}
-
-    def cell(tube_num):
-        value = _fit("{: .2f}".format(od[tube_num])) if tube_num in od else ""
-        return "{}: {:<6}".format(tube_num, value)
-
-    lines = ["Summary of All Tubes:", ""]
-    lines += ["{}  {}".format(cell(row + 1), cell(row + 5)) for row in range(4)]
-    temp_s = "{:.2f}".format(latest_temp) if latest_temp is not None else ""
-    lines += ["", "Temp: {}".format(temp_s)]
-    return lines
-
-
-def build_tube_lines(tube_idx):
-    """
-    Individual tube screen (tube_idx is 0-indexed):
-
-        Tube: 1
-
-        OD:    0.42
-        Blank: 1523
-        Raw:   1001.70
-    """
-    tube_num = tube_idx + 1
-
-    blank = blank_values[tube_idx]
-    blank_s = str(int(blank)) if blank is not None else ""
-
-    od_s = raw_s = ""
-    for t, od_val, _, delta_val in latest_results:
-        if t == tube_num:
-            od_s  = "{:.2f}".format(od_val)
-            raw_s = "{:.2f}".format(delta_val)   # light in (LED on - LED off)
-            break
-
-    return ["Tube {} Info:".format(tube_num),
-            "",
-            "OD:    {}".format(od_s),
-            "Blank: {}".format(blank_s),
-            "Raw:   {}".format(raw_s)]
-
-def build_blank_lines():
-    """
-    Blank values screen. Tubes 1-4 on the left, 5-8 on the right. Tubes that
-    are not included are left empty.
-
-        Blank Values:
-
-        1: 1523    5: 1400
-        2: 1500    6:
-        3:         7:
-        4:         8:
-    """
-    def cell(tube_num):
-        idx = tube_num - 1
-        value = ""
-        if idx < len(blank_values) and blank_values[idx] is not None:
-            value = _fit(int(blank_values[idx]))
-        return "{}: {:<6}".format(tube_num, value)
-
-    lines = ["Blank Values:", ""]
-    lines += ["{}  {}".format(cell(row + 1), cell(row + 5)) for row in range(4)]
-    return lines
-
-def build_network_lines():
-    """
-    Network info screen:
-
-        Network info: 
-        IP: 192.168.1.23
-        WiFi: connected
-        SSID: MyNetwork
-        Last upload codes:
-        OD:   204
-        Temp:
-        Failed Uploads: 
-    """
-    wlan = network.WLAN(network.STA_IF)
-    connected = wlan.isconnected()
-    ip = wlan.ifconfig()[0] if connected else ""
-    try:
-        ssid = wlan.config("ssid")
-    except Exception:
-        ssid = ""
-    od_s   = "" if last_od_status   is None else str(last_od_status)
-    temp_s = "" if last_temp_status is None else str(last_temp_status)
-    return ["Network info: ",
-            "WiFi: {}".format("connected" if connected else "NOT connected"),
-            "SSID: {}".format(_fit(ssid, 15)),
-            "IP: {}".format(ip),
-            "Last upload codes:",
-            "OD:   {}".format(od_s),
-            "Temp: {}".format(temp_s),
-            "Failed Uploads: {}".format(num_failed_uploads)]
-
-
-def build_hardware_lines():
-    return ["Hardware Info:",
-            "",
-            "IODR Metro ESP32-S3",
-            "IODR ID: {}".format(DEVICE_ID),
-            "Sensor: {}".format(ACTIVE_SENSOR)]
-
-def build_instruction_lines():
-    """
-    Instruction screen (21 characters x 8 lines), shown after a short press
-    of CENTER. Fill in the text of each line; leave a line as "" to keep it
-    empty.
-    """
-    return ["Instructions:", 
-            "",
-            "L/R: Single tube view",   
-            "U/D: Summary & info", 
-            "C press: instructions",  
-            "C hold:", "blank all or sel tube",]
+def hardware_lines():                                      
+    """Hardware screen with the actual gain and integration time."""
+    if ACTIVE_SENSOR == "veml6030":
+        gain, integ = VEML6030_GAIN, VEML6030_INTEG_TIME_MS
+    elif ACTIVE_SENSOR == "as7343":
+        gain, integ = AS7343_GAIN, configs.get("integ_time_ms")
+    else:  # as726x
+        gain  = AS726X_GAIN_VALUES.get(AS726X_GAIN_CODE)
+        integ = configs.get("integ_time_ms")
+    return screens.build_hardware_lines(gain, integ)
 
 def refresh_display():
     """Draw whichever screen is currently selected."""
-    if show_instructions:
-        lines = build_instruction_lines()
+    if show_instructions:                                 
+        lines = screens.build_instruction_lines()           
     elif screen_idx != 0:
-        lines = build_tube_lines(screen_idx - 1)
+        lines = screens.build_tube_lines(screen_idx - 1,
+                                         latest_results, blank_values)      
     elif vert_idx == 1:
-        lines = build_network_lines()
+        lines = screens.build_network_lines(last_od_status, last_temp_status,
+                                            num_failed_uploads)              
     elif vert_idx == 2:
-        lines = build_hardware_lines()
+        lines = hardware_lines()                               
     elif vert_idx == 3:
-        lines = build_blank_lines()
+        lines = screens.build_blank_lines(blank_values)                      
     else:
-        lines = build_summary_lines()
+        lines = screens.build_summary_lines(latest_results, latest_temp)    
     oled.write("\n".join(lines))
 
 
@@ -549,6 +501,7 @@ def handle_dpad():
     """
     global dpad_last, screen_idx, vert_idx, display_dirty, show_instructions
     global center_hold_start, center_fired
+    global show_instructions
     if not dpad_ok:
         return False
 
@@ -569,8 +522,7 @@ def handle_dpad():
             blank_requested = True
     else:
         # CENTER was just released: was it a short press?
-        if (center_hold_start is not None and not center_fired and
-                time.ticks_diff(now, center_hold_start) < DPAD_BLANK_HOLD_MS):
+        if center_hold_start is not None and not center_fired:
             show_instructions = not show_instructions
             display_dirty = True
         center_hold_start = None
@@ -585,12 +537,10 @@ def handle_dpad():
             display_dirty = True
 
         screens = len(MUX_CHANNELS) + 1   # summary + one screen per tube
-        if button == RIGHT:
-            vert_idx = 0
+        if button == RIGHT and vert_idx == 0:
             screen_idx = (screen_idx + 1) % screens
             display_dirty = True
-        elif button == LEFT:
-            vert_idx = 0
+        elif button == LEFT and vert_idx == 0:
             screen_idx = (screen_idx - 1) % screens
             display_dirty = True
         elif button in (UP, DOWN):
@@ -669,6 +619,7 @@ blank_button = machine.Pin(BLANK_BUTTON_PIN, machine.Pin.IN, machine.Pin.PULL_UP
 # ---------------------------------------------------------------------------
 def setup():
     global display_dirty, dpad_ok
+    global blank_values
 
     setup_time_start = time.ticks_ms()
 
@@ -681,7 +632,7 @@ def setup():
     print("Active sensor:", ACTIVE_SENSOR)
     print("Device ID:", DEVICE_ID)
 
-    oled.write("\n".join(build_hardware_lines()))
+    oled.write("\n".join(hardware_lines()))
     time.sleep(5) # Read for 5 seconds
 
     dpad_ok = pad.begin()
@@ -713,6 +664,18 @@ def setup():
                 print("AS726x tube {} on MUX ch {} initialized."
                       .format(i + 1, MUX_CHANNELS[i]))
 
+    elif ACTIVE_SENSOR == "as7343":                       
+        for i, s in enumerate(AS7343_SENSORS):
+            s.set_gain(AS7343_GAIN)
+            s.set_channels(6)   # only FXL is used; 6-ch mode reads 1 cycle instead of 3
+            print("AS7343 tube {} on MUX ch {} initialized."
+                  .format(i + 1, MUX_CHANNELS[i]))
+
+        print("\nCalibrating AS7343 integration time across all tubes...")
+        config_routine.find_ideal_integration_time_multi(configs, AS7343_SENSORS)
+        print("Calibration complete. wind_up={:.4f}s  wind_down={:.4f}s".format(
+            configs["wind_up_time"], configs["wind_down_time"]))
+
         # Run integration-time calibration on all tubes — the AS726x parts
         # are identical, and configs["wind_up_time"] / wind_down_time are
         # global, so calibrating once is sufficient.
@@ -726,9 +689,18 @@ def setup():
         print("Calibration complete. wind_up={:.4f}s  wind_down={:.4f}s".format(
             configs["wind_up_time"], configs["wind_down_time"]))
 
-    print("\nSetting blank values — ensure tube holders contain blank solution.")
-    set_blank()
-    print("Blank set. Starting continuous data collection.\n")
+    loaded = load_blank_values()
+    if any(v is not None for v in loaded):
+        blank_values         = loaded
+        configs["blank"]     = blank_values
+        configs["blank_set"] = True
+        print("Loaded saved blank values:", blank_values)
+        oled.write("Loaded saved blanks")
+        time.sleep(2)
+    else:
+        print("\nMismatched saved blanks — ensure tube holders contain blank solution.")
+        set_blank()
+    print("Blank ready. Starting continuous data collection.\n")
 
     if sens.init_stts22h():
         print("STTS22H temperature sensor initialized.")

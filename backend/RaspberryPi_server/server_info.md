@@ -10,7 +10,7 @@ ssh olsonlab-iodr-admin@olsonlab-iodr.kiewit.dartmouth.edu
 ```
 3. Enter the following password for the admin user of the server (SENSITIVE INFO, DO NOT SHARE):
 
-`thermocellum`
+`thermocellum#2027#`
 
 ## Server Setup
 1. Download the [Raspberry Pi Imager](https://www.raspberrypi.com/software/)
@@ -146,5 +146,5 @@ The device is currently located on the bench belonging to Professor Olson in the
 ## Miscellaneous
 
 - `commit_script.sh` is used by Joao for committing changes to the remote repo for each frontend. 
-- `PAT.txt` is the token used by Joao for pushing commits. DO NOT SHARE. DO NOT USE.
 - The `backup` folder contains the a working version of each frontend.
+

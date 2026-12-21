@@ -23,8 +23,8 @@ POINTS_TO_AVERAGE   = 5
 # Sensors / MUX
 # ---------------------------------------------------------------------------
 # Which MUX channels host the sensors (one sensor per channel)
-# Also, remember to select the correct NeoPixel LEDs below
-MUX_CHANNELS = (4, 5, 6, 7) #(2, 1) 
+# Also, remember to select the correct NeoPixel LEDs below and that the channel order in this tuple matters!
+MUX_CHANNELS = (4, 5, 6, 7) # (3, 2)  #(2, 1) 
 
 # Which sensor corresponds to each MUX channel ("veml6030", "as7343", or "as726x")
 ACTIVE_SENSOR = "veml6030" 
@@ -33,6 +33,7 @@ ACTIVE_SENSOR = "veml6030"
 VEML6030_GAIN          = 0.125   # valid: 2, 1, 0.25, 0.125
 VEML6030_INTEG_TIME_MS = 100.0   # valid: 25, 50, 100, 200, 400, 800
 AS726X_GAIN_CODE       = 2       # 0 = 1x, 1 = 3.7x, 2 = 16x, 3 = 64x
+AS7343_GAIN            = 16      # Valid values from 0.5 to 2048, check sensor documentation
 
 # LED read mode:
 #   True  -> only one tube LED lit at a time, cycling through the tubes on
@@ -73,6 +74,7 @@ BLANK_BUTTON_PIN = 14   # active-low, internal pull-up
 NUM_NP_LEDS = 8 # total number of neopixels
 NP_PIN  = 7
 # Which NeoPixel LEDs are being used [0-7] (e.g. `(4, 5, 6, 7)`)
-NP_IDX = (4, 5, 6, 7) #(1, 2) 
+# Remember that the NeoPixel order matters in this tuple!
+NP_IDX = (4, 5, 6, 7) # (0, 1) #(1, 2) 
 
 BUILTIN_LED_PIN = 13
